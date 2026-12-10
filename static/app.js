@@ -35,8 +35,7 @@ const overlayExportClearBtn = document.getElementById("overlayExportClearBtn");
 const overlayExportProgressRow = document.getElementById("overlayExportProgressRow");
 const overlayExportProgressFill = document.getElementById("overlayExportProgressFill");
 const overlayExportProgressLabel = document.getElementById("overlayExportProgressLabel");
-const overlayExportDownloadRow = document.getElementById("overlayExportDownloadRow");
-const overlayExportDownloadLink = document.getElementById("overlayExportDownloadLink");
+const overlayExportResultsListEl = document.getElementById("overlayExportResultsList");
 const overlayExportLogEl = document.getElementById("overlayExportLog");
 
 const clipExportEventUrlInput = document.getElementById("clipExportEventUrl");
@@ -548,18 +547,49 @@ function renderOverlayExport(exportState) {
     overlayExportProgressRow.classList.add("hidden");
   }
 
-  if (exportState.status === "DONE" && exportState.output_filename) {
-    overlayExportDownloadRow.classList.remove("hidden");
-    overlayExportDownloadLink.href = `/downloads/${encodeDownloadPath(exportState.output_filename)}`;
-    overlayExportDownloadLink.textContent = `Download ${exportState.output_filename}`;
-  } else {
-    overlayExportDownloadRow.classList.add("hidden");
-  }
-
+  renderOverlayExportResults(exportState.exports);
   overlayExportBtn.disabled = exportState.running;
   overlayExportStopBtn.disabled = !exportState.running;
   overlayExportClearBtn.disabled = exportState.running;
   renderOverlayExportLog(exportState.logs || []);
+}
+
+function renderOverlayExportResults(exportList) {
+  overlayExportResultsListEl.innerHTML = "";
+  if (!exportList || exportList.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "queue-list-empty";
+    empty.textContent = "No export requested yet.";
+    overlayExportResultsListEl.appendChild(empty);
+    return;
+  }
+
+  for (const item of exportList) {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+
+    const label = document.createElement("span");
+    label.className = "queue-item-url";
+    label.textContent = item.label;
+
+    const badge = document.createElement("span");
+    badge.className = "badge " + (BADGE_CLASSES[item.status] || "badge-idle");
+    badge.textContent = item.status;
+
+    row.appendChild(label);
+    row.appendChild(badge);
+
+    if (item.status === "DONE" && item.output_filename) {
+      const link = document.createElement("a");
+      link.className = "live-event-item-link";
+      link.href = `/downloads/${encodeDownloadPath(item.output_filename)}`;
+      link.textContent = "Download";
+      link.setAttribute("download", "");
+      row.appendChild(link);
+    }
+
+    overlayExportResultsListEl.appendChild(row);
+  }
 }
 
 async function refreshOverlayExportStatus() {

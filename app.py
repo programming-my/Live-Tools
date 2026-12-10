@@ -328,8 +328,11 @@ def _move_standalone_output_into_dated_folder(output_path: str) -> str:
 class OverlayExportState:
     """Tracks the single background job that exports a downloaded replay's
     auction overlay as its own standalone chroma-key video (see
-    overlay/pipeline.py's build_chroma_key_overlay_video) - same shape/
-    single-slot pattern as JobState above."""
+    overlay/pipeline.py's build_chroma_key_overlay_video) - same single-slot
+    pattern as JobState above. A title search can match more than one
+    occurrence (an item run more than once during the live), so - like
+    ClipExportState - one job can produce several output files, each with
+    its own tracked progress/result."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -349,7 +352,7 @@ class OverlayExportState:
         # retry/warning messages before anyone could read them, making a
         # real data-loss warning invisible in practice.
         self.logs: deque = deque(maxlen=5000)
-        self.output_filename: Optional[str] = None
+        self.exports: list = []
         self.progress: Optional[float] = None
 
     def reset(self, filename: str, event_url: str, title_query: Optional[str]) -> None:
@@ -366,7 +369,7 @@ class OverlayExportState:
 
     def clear(self) -> None:
         """Resets back to a blank IDLE state - the UI's "Clear" button, for
-        dismissing a finished/errored run's result and log rather than
+        dismissing a finished/errored run's results and log rather than
         leaving them on screen until the next export overwrites them."""
         with self.lock:
             self._reset_locked()
@@ -375,14 +378,27 @@ class OverlayExportState:
         with self.lock:
             self.logs.append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "msg": message})
 
+    def set_exports(self, labels: list) -> None:
+        """Called once the fetch/search phase completes and every match to
+        be rendered is known (even just the one, for a single-match or
+        full-event export) - populates the results list up front so the UI
+        can show every expected row immediately, before any rendering has
+        actually finished."""
+        with self.lock:
+            self.exports = [{"label": label, "output_filename": None, "status": "PENDING"} for label in labels]
+
+    def set_export_result(self, index: int, status: str, output_filename: Optional[str] = None) -> None:
+        with self.lock:
+            self.exports[index]["status"] = status
+            self.exports[index]["output_filename"] = output_filename
+
     def set_progress(self, percent: float) -> None:
         with self.lock:
             self.progress = percent
 
-    def set_done(self, output_filename: str) -> None:
+    def set_done(self) -> None:
         with self.lock:
             self.status = "DONE"
-            self.output_filename = output_filename
             self.progress = 100
 
     def set_error(self) -> None:
@@ -397,7 +413,7 @@ class OverlayExportState:
                 "title_query": self.title_query,
                 "status": self.status,
                 "logs": list(self.logs),
-                "output_filename": self.output_filename,
+                "exports": [dict(e) for e in self.exports],
                 "progress": self.progress,
                 "running": self.is_running(),
             }
@@ -559,11 +575,13 @@ def _try_start_overlay_export(filename: Optional[str], event_url: str, title_que
     _find_download_for_event) - if None, the export instead renders directly
     from the event's own data with no source video (see
     build_standalone_chroma_key_overlay_video). If title_query is given,
-    exports just the one matching auction - the output filename includes a
+    exports every occurrence matching it - the output filename includes a
     slug of the query so exporting a second item for the same event/replay
-    gets its own file instead of overwriting the first (the real listing_id
-    isn't known until the search inside the job itself finds it - see
-    overlay.protocol.fetch_history_for_title). With no title_query, exports
+    gets its own file instead of overwriting the first; if the title matches
+    more than one occurrence (an item run more than once during the live),
+    the pipeline itself appends _2, _3, ... for the later ones (the match
+    count isn't known until the search inside the job itself finds them -
+    see overlay.pipeline._match_output_path). With no title_query, exports
     the whole event instead, slugged as "full-event"."""
     with overlay_export_start_lock:
         if overlay_export_state.is_running():
@@ -714,31 +732,53 @@ def _run_overlay_export(
     def should_stop() -> bool:
         return stop_event is not None and stop_event.is_set()
 
+    def on_matches_found(labels: list) -> None:
+        overlay_export_state.set_exports(labels)
+
+    # A title matching several occurrences shares one source replay across
+    # every one of its own output files - _move_into_dated_folder only
+    # needs (and is only able) to move the source once, so this tracks
+    # whichever path it's actually at as each match's own output file is
+    # moved in turn, rather than repeatedly passing the now-stale original
+    # source_path to a file that already moved.
+    current_source = {"path": source_path}
+
+    def on_export_done(index: int, success: bool, job_output_path: str) -> None:
+        if not success:
+            overlay_export_state.set_export_result(index, "ERROR")
+            return
+        try:
+            if current_source["path"] is not None:
+                new_source_path, new_output_path = _move_into_dated_folder(current_source["path"], job_output_path)
+                current_source["path"] = new_source_path
+                on_log(f"Grouped replay + overlay into {os.path.dirname(new_output_path)}")
+            else:
+                new_output_path = _move_standalone_output_into_dated_folder(job_output_path)
+                on_log(f"Saved into {os.path.dirname(new_output_path)}")
+        except OSError as e:
+            on_log(f"Couldn't move the file into a dated folder ({e}) - leaving it in place.")
+            new_output_path = job_output_path
+        overlay_export_state.set_export_result(index, "DONE", os.path.relpath(new_output_path, DOWNLOADS_DIR))
+
     try:
         if source_path is not None:
-            success = build_chroma_key_overlay_video(
+            results = build_chroma_key_overlay_video(
                 event_url, source_path, output_path, title_query, on_log=on_log, on_progress=overlay_export_state.set_progress,
-                should_stop=should_stop,
+                on_matches_found=on_matches_found, on_export_done=on_export_done, should_stop=should_stop,
             )
         else:
             on_log("No downloaded replay found for this event - rendering directly from the event's own data instead.")
-            success = build_standalone_chroma_key_overlay_video(
+            results = build_standalone_chroma_key_overlay_video(
                 event_url, output_path, title_query, on_log=on_log, on_progress=overlay_export_state.set_progress,
-                should_stop=should_stop,
+                on_matches_found=on_matches_found, on_export_done=on_export_done, should_stop=should_stop,
             )
 
-        if success:
-            try:
-                if source_path is not None:
-                    _, new_output_path = _move_into_dated_folder(source_path, output_path)
-                    on_log(f"Grouped replay + overlay into {os.path.dirname(new_output_path)}")
-                else:
-                    new_output_path = _move_standalone_output_into_dated_folder(output_path)
-                    on_log(f"Saved into {os.path.dirname(new_output_path)}")
-            except OSError as e:
-                on_log(f"Couldn't move the file into a dated folder ({e}) - leaving it in place.")
-                new_output_path = output_path
-            overlay_export_state.set_done(os.path.relpath(new_output_path, DOWNLOADS_DIR))
+        # Mirrors ClipExportState's own philosophy (_run_clip_export): the
+        # overall job is DONE only if every attempted export actually
+        # succeeded - ERROR if nothing could even be fetched, or if any one
+        # match's render/export failed.
+        if results and all(success for _path, success in results):
+            overlay_export_state.set_done()
         else:
             overlay_export_state.set_error()
     except Exception as e:
@@ -1246,14 +1286,16 @@ async def live_overlay_ws(websocket: WebSocket, event_id: str) -> None:
 
 @app.get("/api/tunnel-url")
 def get_tunnel_url() -> dict:
-    """Lazily starts (or reuses) a cloudflared tunnel to edge_app - see
-    tunnel.py and desktop_launcher.py's second uvicorn server on
-    tunnel.EDGE_PORT - so Talent View / OBS URL links work from anywhere,
-    not just this machine. Waits up to tunnel.py's default 30s for a result
-    (whether this request is the one starting it, or one already kicked off
-    by the live-event "is it ready yet" gate) before giving up with a clear
-    503 - never hangs indefinitely regardless of how long that startup
-    actually takes under the hood."""
+    """Starts (or reuses) a cloudflared tunnel to edge_app - see tunnel.py
+    and desktop_launcher.py's second uvicorn server on tunnel.EDGE_PORT -
+    so Talent View / OBS URL links work from anywhere, not just this
+    machine. Only ever called explicitly (the "Connect Tunnel" button, or
+    static/live.js's overlayBaseUrl() once the tunnel is already connected)
+    - watching an event never triggers this. Waits up to tunnel.py's
+    default 30s for a result (whether this request is the one starting it,
+    or one already kicked off by a concurrent caller) before giving up with
+    a clear 503 - never hangs indefinitely regardless of how long that
+    startup actually takes under the hood."""
     try:
         return {"url": tunnel.get_or_start_tunnel_url()}
     except RuntimeError as e:
@@ -1262,9 +1304,21 @@ def get_tunnel_url() -> dict:
 
 @app.get("/api/tunnel-status")
 def get_tunnel_status() -> dict:
-    """Non-blocking - for a UI indicator showing whether the tunnel
-    (started at app launch - see _start_tunnel_at_launch) is still
+    """Non-blocking - for a UI indicator showing whether the tunnel (started
+    only by the explicit "Connect Tunnel" button - watching an event never
+    starts or waits on it, see live/session.py's EventSession) is still
     connecting or already up, without making the caller wait either way."""
+    return tunnel.get_status()
+
+
+@app.post("/api/tunnel-disconnect")
+def post_tunnel_disconnect() -> dict:
+    """The "Disconnect Tunnel" button - tears down an already-connected
+    tunnel, or aborts one still mid-start. Talent View / OBS URL links then
+    revert to this machine's local address (see static/live.js's
+    overlayBaseUrl(), which only prefers the tunnel while its status is
+    "connected")."""
+    tunnel.disconnect_tunnel()
     return tunnel.get_status()
 
 
@@ -1289,25 +1343,3 @@ def _start_edge_server() -> None:
     ).start()
 
 
-@app.on_event("startup")
-def _start_tunnel_at_launch() -> None:
-    """Starts the sharing tunnel immediately at app launch rather than
-    waiting for the first "Start watching" click, so cloudflared has the
-    maximum possible head start - by the time anyone actually wants a
-    Talent View / OBS URL link, it's usually already connected, instead of
-    making that first click wait on it. live/session.py's own "is it ready
-    yet" gate (EventSession._ensure_tunnel) still runs on every watched
-    event too, as a correctness safety net for the rare case someone starts
-    watching within seconds of launching the app - it'll just resolve
-    near-instantly against the cached result in the common case now.
-
-    Note this means the tunnel - and the public link it creates - stays up
-    for as long as the app is running, not just while an event is being
-    watched; see tunnel.py / README's note on treating that link as
-    sensitive while it's live."""
-    def _start() -> None:
-        try:
-            tunnel.get_or_start_tunnel_url()
-        except Exception:
-            pass  # a real "Start watching"/button click will retry and surface any failure then
-    threading.Thread(target=_start, daemon=True).start()

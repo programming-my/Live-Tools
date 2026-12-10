@@ -539,10 +539,11 @@ async def _fetch_category(
     upfront - `stop_when`, if given, returns True once called with the
     messages gathered so far: workers then stop pulling further NEW
     windows (already in-flight ones still finish naturally) instead of
-    working through the rest of the queue regardless. Used by
-    fetch_history_for_title to stop scanning pin/listing history the
-    moment a title match is found, rather than needing the whole event's
-    pin history first.
+    working through the rest of the queue regardless. (Not currently used
+    by any production caller - finding *every* title match, not just the
+    first, means always scanning the whole pin_updates category - see
+    fetch_history_for_all_title_matches - but the mechanism is kept as a
+    general capability of this worker pool.)
 
     on_progress, if given, is called with a 0.0-1.0 fraction of this
     category's total duration *fully resolved* so far (a window counts
@@ -790,7 +791,7 @@ def fetch_full_history(
     }
 
 
-def fetch_history_for_title(
+def fetch_history_for_all_title_matches(
     event_url: str,
     title_query: str,
     on_log: Optional[Callable[[str], None]] = None,
@@ -798,25 +799,27 @@ def fetch_history_for_title(
     on_progress: Optional[Callable[[float], None]] = None,
 ) -> Optional[dict]:
     """
-    Like fetch_full_history, but targeted at exactly one auction by its
-    listing title instead of the whole event - much faster when the match
-    isn't near the very end of the event, since it never needs the whole
-    event's data: scans pin/listing history only until a *complete* title
-    match is found (see timeline.find_complete_segment_by_title), stopping
-    there rather than continuing through the rest of the event (see
-    _fetch_category's stop_when), then fetches auction/bid events only for
-    that matched segment's own narrow time range - not the whole event's.
+    Like fetch_full_history, but targeted at every auction matching a
+    listing title instead of the whole event. An item run more than once
+    during a live event (the same listing re-pinned, or relisted under a
+    fresh listing_id after not selling the first time) can produce more
+    than one match - finding all of them requires having scanned the whole
+    event's pin/listing history first (an occurrence could be the very
+    last thing pinned), so unlike the old single-match search this always
+    fetches the complete pin_updates category rather than stopping at the
+    first match. The auction/bid fetch is still narrowed to just the
+    matched segments' own time ranges - fetched concurrently, one window
+    per match sharing a single semaphore, mirroring fetch_full_history's
+    own concurrent-categories pattern - rather than the whole event's,
+    preserving most of the original speed win.
 
-    Same cost as fetch_full_history in the worst case (title not found at
-    all, or it's the very last thing pinned) - nothing can be known about
-    where a title falls without having looked for it.
-
-    Returns a history dict in the same shape fetch_full_history returns
-    (plus "matched_listing_id", the title match's own listing_id, for
-    overlay.timeline.find_listing_segment to locate it again after
-    build_timeline), or None if no match was found anywhere in the event.
+    Returns a history dict in the same shape fetch_full_history returns,
+    plus "matched_segments": the list of matched segment dicts (sorted
+    chronologically by pinned_offset, see
+    timeline.find_all_complete_segments_by_title), or None if no match was
+    found anywhere in the event.
     """
-    from .timeline import find_complete_segment_by_title  # local: timeline imports fetch_listing_title from here
+    from .timeline import find_all_complete_segments_by_title  # local: timeline imports fetch_listing_title from here
 
     log = on_log or (lambda msg: None)
     tracker = _FailureTracker()
@@ -840,16 +843,6 @@ def fetch_history_for_title(
             pass
 
     async def _run() -> Optional[dict]:
-        matched_segment: dict = {"value": None}
-        pin_updates_scanned: list = []
-
-        def stop_when(messages_so_far: list) -> bool:
-            segment = find_complete_segment_by_title(messages_so_far, title_query, start_dt)
-            if segment is not None:
-                matched_segment["value"] = segment
-                return True
-            return False
-
         try:
             async with websockets.connect(WS_URL, subprotocols=["v10.stomp", "v11.stomp", "v12.stomp"], ping_interval=None) as ws:
                 common_headers = {
@@ -867,30 +860,44 @@ def fetch_history_for_title(
                 mux.start()
                 heartbeat_task = asyncio.create_task(_heartbeat_loop(mux))
                 try:
-                    log(f"Searching pin/listing history for a title matching \"{title_query}\"...")
-                    pin_updates_scanned = await _fetch_category(
+                    log(f"Searching pin/listing history for every title matching \"{title_query}\"...")
+                    pin_updates = await _fetch_category(
                         mux, common_headers, event_id, ["EventListingsUpdated"], start_dt, end_dt, DEFAULT_CHUNK_SECONDS,
                         log, tracker, should_stop,
                         (lambda frac: on_progress(frac * 0.6)) if on_progress is not None else None,
-                        None, None, stop_when,
                     )
-                    segment = matched_segment["value"]
-                    if segment is None:
+                    segments = find_all_complete_segments_by_title(pin_updates, title_query, start_dt)
+                    if not segments:
                         log(f"No auction found with a title matching \"{title_query}\" after scanning the whole event.")
                         return None
                     log(
-                        f"Found \"{segment['title']}\" ({segment['pinned_offset']:.0f}s..{segment['unpinned_offset']:.0f}s "
-                        "into the event) - fetching just its auction/bid events..."
+                        f"Found {len(segments)} matching occurrence(s) - "
+                        + ", ".join(f"\"{s['title']}\" ({s['pinned_offset']:.0f}s..{s['unpinned_offset']:.0f}s)" for s in segments)
+                        + " - fetching each one's auction/bid events concurrently..."
                     )
 
-                    seg_start = start_dt + timedelta(seconds=segment["pinned_offset"])
-                    seg_end = start_dt + timedelta(seconds=segment["unpinned_offset"])
-                    auctions = await _fetch_category(
-                        mux, common_headers, event_id, AUCTION_MESSAGE_TYPES, seg_start, seg_end, DEFAULT_CHUNK_SECONDS,
-                        log, tracker, should_stop,
-                        (lambda frac: on_progress(0.6 + frac * 0.4)) if on_progress is not None else None,
-                    )
-                    log(f"Fetched {len(auctions)} auction/bid event(s) for the matched listing.")
+                    semaphore = asyncio.Semaphore(MAX_CONCURRENT_WINDOWS)
+                    progress_weight = 0.4 / len(segments)
+
+                    def _scaled_progress(index: int) -> Optional[Callable[[float], None]]:
+                        if on_progress is None:
+                            return None
+                        base = 0.6 + index * progress_weight
+                        return lambda frac: on_progress(base + frac * progress_weight)
+
+                    segment_tasks = [
+                        asyncio.ensure_future(_fetch_category(
+                            mux, common_headers, event_id, AUCTION_MESSAGE_TYPES,
+                            start_dt + timedelta(seconds=segment["pinned_offset"]),
+                            start_dt + timedelta(seconds=segment["unpinned_offset"]),
+                            DEFAULT_CHUNK_SECONDS, log, tracker, should_stop,
+                            _scaled_progress(index), None, semaphore,
+                        ))
+                        for index, segment in enumerate(segments)
+                    ]
+                    segment_auctions = await asyncio.gather(*segment_tasks)
+                    auctions = [event for events in segment_auctions for event in events]
+                    log(f"Fetched {len(auctions)} auction/bid event(s) across {len(segments)} matched occurrence(s).")
                     if on_progress is not None:
                         on_progress(1.0)
                     return {
@@ -898,10 +905,10 @@ def fetch_history_for_title(
                         "start_time": session["start_time"],
                         "end_time": session["end_time"],
                         "auctions": auctions,
-                        "pin_updates": pin_updates_scanned,
+                        "pin_updates": pin_updates,
                         "viewer_stats": [],
                         "lost_ranges": [],
-                        "matched_listing_id": segment["listing_id"],
+                        "matched_segments": segments,
                     }
                 finally:
                     heartbeat_task.cancel()

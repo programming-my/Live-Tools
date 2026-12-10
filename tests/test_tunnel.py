@@ -42,6 +42,9 @@ def _reset_tunnel_state():
     tunnel._tunnel_error = None
     tunnel._start_thread = None
     tunnel._start_done.clear()
+    tunnel._process = None
+    tunnel._abort_event.clear()
+    tunnel._disconnected = False
 
 
 def test_a_caller_that_gives_up_does_not_block_a_later_caller(monkeypatch):
@@ -106,5 +109,107 @@ def test_concurrent_callers_do_not_start_duplicate_tunnels(monkeypatch):
 
         assert call_count["n"] == 1
         assert results == ["https://fake.trycloudflare.com"] * 5
+    finally:
+        _reset_tunnel_state()
+
+
+def test_disconnect_while_connected_resets_to_idle_and_terminates_process():
+    """The "Disconnect Tunnel" button's simple case: a tunnel that's already
+    up gets torn down and reported idle again, not left in some lingering
+    "connected" state."""
+    _reset_tunnel_state()
+    try:
+        class _FakeProcess:
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+
+        fake_process = _FakeProcess()
+        tunnel._process = fake_process
+        tunnel._tunnel_url = "https://fake.trycloudflare.com"
+        assert tunnel.get_status() == {"status": "connected", "url": "https://fake.trycloudflare.com"}
+
+        tunnel.disconnect_tunnel()
+
+        assert fake_process.terminated
+        assert tunnel.get_status() == {"status": "idle"}
+    finally:
+        _reset_tunnel_state()
+
+
+def test_disconnect_while_starting_aborts_cleanly_without_a_stale_error(monkeypatch):
+    """The trickier case: disconnecting while _run_tunnel_startup is still
+    running in its background thread must not crash it (polling a process
+    the disconnect already nulled out), and that thread's own eventual
+    fallback write must not clobber the clean "idle" state with a confusing
+    "Timed out waiting for the tunnel to start." error - the user asked to
+    stop, that's not a failure."""
+    _reset_tunnel_state()
+    try:
+        monkeypatch.setattr(tunnel, "CLOUDFLARED_BIN", "fake-cloudflared")
+
+        processes = []
+
+        class _FakeProcess:
+            def __init__(self):
+                self.stdout = iter(())  # no output, ever - EOF immediately
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeProcess()
+            processes.append(proc)
+            return proc
+
+        monkeypatch.setattr(tunnel.subprocess, "Popen", fake_popen)
+
+        try:
+            tunnel.get_or_start_tunnel_url(wait_timeout=0.05)
+            assert False, "expected a timeout error - nothing has connected yet"
+        except RuntimeError:
+            pass
+
+        assert tunnel.get_status()["status"] == "starting"
+
+        tunnel.disconnect_tunnel()
+        assert tunnel.get_status() == {"status": "idle"}  # reported immediately, not after the thread unwinds
+        assert processes[0].terminated
+
+        tunnel._start_thread.join(timeout=2.0)
+        assert not tunnel._start_thread.is_alive()
+        assert tunnel._tunnel_error is None
+        assert tunnel._tunnel_url is None
+        assert tunnel.get_status() == {"status": "idle"}
+    finally:
+        _reset_tunnel_state()
+
+
+def test_reconnect_after_disconnect_starts_a_fresh_attempt(monkeypatch):
+    """A disconnect followed by clicking "Connect Tunnel" again must not get
+    stuck idle forever because of a stale abort flag left over from the
+    disconnect."""
+    _reset_tunnel_state()
+    try:
+        def fake_slow_startup():
+            time.sleep(0.1)
+            tunnel._tunnel_url = "https://fake.trycloudflare.com"
+            tunnel._start_done.set()
+
+        monkeypatch.setattr(tunnel, "_run_tunnel_startup", fake_slow_startup)
+
+        tunnel._disconnected = True
+        tunnel._abort_event.set()
+        assert tunnel.get_status() == {"status": "idle"}
+
+        url = tunnel.get_or_start_tunnel_url(wait_timeout=5.0)
+        assert url == "https://fake.trycloudflare.com"
+        assert tunnel.get_status() == {"status": "connected", "url": "https://fake.trycloudflare.com"}
     finally:
         _reset_tunnel_state()

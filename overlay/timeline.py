@@ -389,67 +389,25 @@ def build_timeline(history: dict, on_log: Optional[Callable[[str], None]] = None
     return OverlayTimeline(auctions, viewers)
 
 
-def _segment_rank(seg: dict) -> tuple:
-    """Ranks a segment by how much it looks like "the real auction" rather
-    than a pin flicker - most bids wins, then longest duration. Shared by
-    find_listing_segment (pick the best occurrence of one known listing)
-    and list_distinct_listings (dedupe a listing pinned more than once down
-    to a single dropdown entry)."""
-    end = seg.get("unpinned_offset")
-    duration = (end - seg["pinned_offset"]) if end is not None else float("inf")
-    return (len(seg.get("bids") or []), duration)
+def find_all_complete_segments_by_title(pin_events: list, title_query: str, start_dt: datetime) -> list:
+    """Builds pin segments from the event's pin/listing history and returns
+    every one whose title contains title_query (case-insensitive) AND is
+    complete - has both a pinned_offset and an unpinned_offset, i.e. the
+    item's whole pin lifecycle has actually been seen, not just its start.
 
-
-def find_listing_segment(
-    timeline: OverlayTimeline, listing_id: str, on_log: Optional[Callable[[str], None]] = None,
-) -> Optional[dict]:
-    """Locates the segment for one specific listing (eBay's own item
-    number), for exporting just that auction instead of the whole event.
-    A listing can legitimately be pinned more than once (flickers
-    pinned-then-unpinned before its real start, or gets briefly re-pinned
-    showing its already-sold result after ending - see
-    _build_pin_segments) - when that happens, prefers whichever occurrence
-    actually has bids (the real auction, not a flicker), falling back to
-    the longest one if none do."""
-    log = on_log or (lambda m: None)
-    listing_id = str(listing_id).strip()
-    matches = [seg for seg in timeline.auctions if str(seg.get("listing_id")) == listing_id]
-    if not matches:
-        log(f"No auction found for item number {listing_id} in this event.")
-        return None
-    if len(matches) > 1:
-        log(f"Item number {listing_id} was pinned {len(matches)} separate times - using the occurrence with the most real activity.")
-
-    return max(matches, key=_segment_rank)
-
-
-def find_complete_segment_by_title(pin_events: list, title_query: str, start_dt: datetime) -> Optional[dict]:
-    """Builds pin segments from whatever pin_updates have been gathered so
-    far (not necessarily the whole event) and looks for one whose title
-    contains title_query (case-insensitive) AND is complete - has both a
-    pinned_offset and an unpinned_offset, i.e. the item's whole pin
-    lifecycle has actually been seen, not just its start. Used to let a
-    title-based search stop fetching pin_updates the moment a real match
-    is found, instead of needing the entire event's pin history first (see
-    overlay/protocol.py's fetch_history_for_title) - "complete" matters
-    here specifically because a half-seen segment might still turn out to
-    be a title match too, but we don't know its real bounds yet, so
-    stopping on an incomplete one would just need another pass.
-
-    Among several complete matches (a listing pinned more than once, or
-    multiple similarly-titled listings seen so far), picks the one with
-    the most real activity (see _segment_rank) - but since this only sees
-    pin_updates scanned *up to the point of stopping*, an even better
-    match later in the event is never considered, by design - that's the
-    whole point of not scanning the rest of the event once satisfied."""
+    An item run more than once during a live event (the same listing
+    re-pinned, or relisted under a fresh listing_id after not selling the
+    first time) produces more than one matching segment here - all of them
+    are returned, sorted chronologically by pinned_offset, rather than
+    picking a single "best" one, since the caller wants to export every
+    occurrence (see overlay/protocol.py's fetch_history_for_all_title_matches)."""
     query = title_query.strip().lower()
     if not query:
-        return None
+        return []
     segments = _build_pin_segments(pin_events, start_dt)
     matches = [
         seg for seg in segments
         if seg.get("unpinned_offset") is not None and seg.get("title") and query in seg["title"].lower()
     ]
-    if not matches:
-        return None
-    return max(matches, key=_segment_rank)
+    matches.sort(key=lambda seg: seg["pinned_offset"])
+    return matches

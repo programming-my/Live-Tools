@@ -41,6 +41,14 @@ _tunnel_url: Optional[str] = None
 _tunnel_error: Optional[str] = None
 _start_thread: Optional[threading.Thread] = None
 _start_done = threading.Event()
+# Set by disconnect_tunnel() (the "Disconnect Tunnel" button) and cleared at
+# the start of each new connection attempt - lets a still-starting
+# _run_tunnel_startup notice it's been told to give up (so it can bail out
+# quietly instead of reporting a confusing "timed out" error), and lets
+# get_status() report "idle" immediately rather than waiting for that
+# background thread to actually unwind.
+_abort_event = threading.Event()
+_disconnected = False
 
 
 def _pump_lines_into_queue(stream, line_queue: "queue.Queue[str]") -> None:
@@ -87,6 +95,8 @@ def _wait_until_reachable(url: str, timeout: float) -> bool:
     hostname = url.split("://", 1)[-1].split("/", 1)[0]
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if _abort_event.is_set():
+            return False
         if _dns_resolves_raw(hostname):
             break
         time.sleep(0.5)
@@ -94,6 +104,8 @@ def _wait_until_reachable(url: str, timeout: float) -> bool:
         return False
 
     while time.monotonic() < deadline:
+        if _abort_event.is_set():
+            return False
         try:
             requests.get(url, timeout=3)
             return True
@@ -124,22 +136,35 @@ def _run_tunnel_startup() -> None:
             text=True,
             bufsize=1,
         )
+        # A local reference to this attempt's own process, used for every
+        # .poll() check below - unlike the module-level _process, a
+        # concurrent disconnect_tunnel() can never null this out from under
+        # us, so there's no risk of polling a None.
+        proc = _process
 
         # Read cloudflared's output from a background thread into a queue so
         # we can enforce a real timeout - a direct blocking readline() loop
         # here could hang indefinitely if cloudflared never prints the URL.
         line_queue: "queue.Queue[str]" = queue.Queue()
-        reader = threading.Thread(target=_pump_lines_into_queue, args=(_process.stdout, line_queue), daemon=True)
+        reader = threading.Thread(target=_pump_lines_into_queue, args=(proc.stdout, line_queue), daemon=True)
         reader.start()
 
         candidate_url: Optional[str] = None
         deadline = time.monotonic() + _STARTUP_TIMEOUT
         while time.monotonic() < deadline:
+            if _abort_event.is_set():
+                return  # disconnect_tunnel() already cleaned up shared state - nothing more to do
             remaining = deadline - time.monotonic()
+            # A short poll interval (rather than blocking for the full
+            # `remaining` on one get()) so this loop notices an abort, or
+            # cloudflared exiting on its own, within a fraction of a second
+            # instead of only once the whole remaining timeout has elapsed.
             try:
-                line = line_queue.get(timeout=max(remaining, 0))
+                line = line_queue.get(timeout=min(max(remaining, 0), 0.5))
             except queue.Empty:
-                break
+                if proc.poll() is not None:
+                    break
+                continue
             if candidate_url is None:
                 match = _URL_RE.search(line)
                 if match:
@@ -147,12 +172,16 @@ def _run_tunnel_startup() -> None:
             if candidate_url and _REGISTERED_RE.search(line):
                 remaining = deadline - time.monotonic()
                 if _wait_until_reachable(candidate_url, timeout=max(remaining, 10.0)):
+                    if _abort_event.is_set():
+                        return  # disconnected while confirming reachability - discard this result
                     _tunnel_url = candidate_url
                     return
                 break
-            if _process.poll() is not None:
+            if proc.poll() is not None:
                 break
 
+        if _abort_event.is_set():
+            return  # disconnect_tunnel() already cleaned up shared state - nothing more to do
         stop_tunnel()
         _tunnel_error = "Timed out waiting for the tunnel to start."
     finally:
@@ -180,9 +209,11 @@ def get_or_start_tunnel_url(wait_timeout: float = 30.0) -> str:
     with _state_lock:
         if _tunnel_url:
             return _tunnel_url
-        global _start_thread
+        global _start_thread, _disconnected
         if _start_thread is None or not _start_thread.is_alive():
             _start_done.clear()
+            _abort_event.clear()
+            _disconnected = False
             _start_thread = threading.Thread(target=_run_tunnel_startup, daemon=True)
             _start_thread.start()
 
@@ -198,16 +229,25 @@ def get_or_start_tunnel_url(wait_timeout: float = 30.0) -> str:
 def get_status() -> dict:
     """Non-blocking status check for a UI indicator - unlike
     get_or_start_tunnel_url(), never waits, and doesn't start anything
-    (there's nothing to lazily start now that app.py kicks this off at
-    launch - see _start_tunnel_at_launch). One of:
-    - {"status": "idle"} - hasn't been started yet (shouldn't normally be
-      seen once the app's finished launching).
+    itself (that only happens via the explicit "Connect Tunnel" button -
+    watching an event, and using its Talent View/OBS URL locally, never
+    starts or waits on this - see live/session.py's EventSession).
+    One of:
+    - {"status": "idle"} - hasn't been started yet (the common case until
+      "Connect Tunnel" is clicked).
     - {"status": "starting"} - in progress.
     - {"status": "connected", "url": "..."} - ready to use.
     - {"status": "error", "detail": "..."} - the last attempt failed; a
       real call to get_or_start_tunnel_url() will retry.
     """
     with _state_lock:
+        if _disconnected:
+            # Reported immediately once disconnect_tunnel() runs, even if
+            # _run_tunnel_startup's own background thread (when a disconnect
+            # interrupted a still-"starting" attempt) hasn't actually
+            # unwound yet - the user already asked for idle/local-only, and
+            # shouldn't see a stale "starting" until that thread notices.
+            return {"status": "idle"}
         if _tunnel_url:
             return {"status": "connected", "url": _tunnel_url}
         if _start_thread is not None and _start_thread.is_alive():
@@ -223,3 +263,19 @@ def stop_tunnel() -> None:
         _process.terminate()
         _process = None
     _tunnel_url = None
+
+
+def disconnect_tunnel() -> None:
+    """Explicit user-initiated stop (the "Disconnect Tunnel" button) - works
+    whether the tunnel is already connected or still mid-attempt, in which
+    case it aborts the in-progress cloudflared startup rather than waiting
+    it out. Afterwards get_status() reports "idle" right away, not "error" -
+    a real failure (see _run_tunnel_startup) is a different thing from the
+    user choosing to stop one that was working fine, or one that was still
+    trying."""
+    global _tunnel_error, _disconnected
+    with _state_lock:
+        _abort_event.set()
+        stop_tunnel()
+        _tunnel_error = None
+        _disconnected = True

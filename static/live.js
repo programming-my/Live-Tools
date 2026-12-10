@@ -2,6 +2,7 @@ const liveEventUrlInput = document.getElementById("liveEventUrl");
 const liveStartBtn = document.getElementById("liveStartBtn");
 const liveEventsListEl = document.getElementById("liveEventsList");
 const tunnelStatusBadge = document.getElementById("tunnelStatusBadge");
+const connectTunnelBtn = document.getElementById("connectTunnelBtn");
 
 const LIVE_STATUS_BADGE_CLASSES = {
   starting: "badge-waiting",
@@ -25,20 +26,61 @@ const TUNNEL_STATUS_LABELS = {
   error: "Tunnel unavailable",
 };
 
-// The tunnel is a single app-wide resource (started at launch - see
-// app.py's _start_tunnel_at_launch), not tied to any one watched event, so
-// it gets its own small indicator and polling loop rather than living
-// inside renderLiveEvents/refreshLiveEvents.
+// The tunnel is a single app-wide resource (started only by explicitly
+// clicking "Connect Tunnel" below), entirely optional and not tied to any
+// one watched event - watching an event and using its Talent
+// View/OBS URL locally never needs it (see live/session.py's EventSession,
+// which no longer has any tunnel coupling at all) - so it gets its own
+// small indicator and polling loop rather than living inside
+// renderLiveEvents/refreshLiveEvents. Tracked in a module-level variable so
+// openTalentView/copyObsUrl can check it synchronously instead of awaiting
+// a fresh status fetch on every click.
+let currentTunnelStatus = "idle";
+
+// While connectTunnelBtn's own click handler is running, the periodic
+// refreshTunnelStatus() poll below leaves its label/disabled state alone -
+// otherwise a status response landing mid-click could stomp on the
+// "Starting tunnel..."/"Disconnecting..." busy text the handler just set.
+let connectTunnelActionInFlight = false;
+
 async function refreshTunnelStatus() {
   const res = await fetch("/api/tunnel-status");
   const data = await res.json();
+  currentTunnelStatus = data.status;
   tunnelStatusBadge.className = "badge " + (TUNNEL_STATUS_BADGE_CLASSES[data.status] || "badge-idle");
   tunnelStatusBadge.textContent = TUNNEL_STATUS_LABELS[data.status] || data.status;
-  // Starting to watch an event already waits on the tunnel internally
-  // before showing "live" (see live/session.py's gate) - greying the
-  // button out until then makes that wait visible up front instead of
-  // looking like nothing happened after clicking "Start watching".
-  liveStartBtn.disabled = data.status !== "connected";
+  if (connectTunnelActionInFlight) return;
+  const isActive = data.status === "connected" || data.status === "starting";
+  connectTunnelBtn.textContent = isActive ? "Disconnect Tunnel" : "Connect Tunnel";
+  connectTunnelBtn.disabled = false;
+}
+
+// connectTunnelBtn is dual-purpose: "Connect Tunnel" while idle/error (starts
+// one), "Disconnect Tunnel" while connected/starting (tears down the live
+// tunnel, or aborts one still starting) - refreshTunnelStatus() above picks
+// the right label, this picks the right action to match.
+async function handleConnectTunnelClick() {
+  const disconnecting = currentTunnelStatus === "connected" || currentTunnelStatus === "starting";
+  connectTunnelActionInFlight = true;
+  connectTunnelBtn.disabled = true;
+  connectTunnelBtn.textContent = disconnecting ? "Disconnecting..." : "Starting tunnel...";
+  try {
+    if (disconnecting) {
+      tunnelUrlPromise = null; // the tunnel's about to die - don't hand out a cached URL for it
+      const res = await fetch("/api/tunnel-disconnect", { method: "POST" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || "Failed to disconnect the tunnel.");
+      }
+    } else {
+      await getTunnelUrl();
+    }
+  } catch (err) {
+    alert(err.message || "Something went wrong.");
+  } finally {
+    connectTunnelActionInFlight = false;
+    await refreshTunnelStatus(); // sets the label/disabled state for whatever actually happened
+  }
 }
 
 async function startLiveEvent() {
@@ -88,14 +130,14 @@ function getTunnelUrl() {
   return tunnelUrlPromise;
 }
 
-async function withTunnelButtonState(button, action) {
+async function withBusyButtonState(button, busyText, action) {
   const originalText = button.textContent;
   button.disabled = true;
-  button.textContent = "Starting tunnel...";
+  button.textContent = busyText;
   try {
     await action();
   } catch (err) {
-    alert(err.message || "Could not start the sharing tunnel.");
+    alert(err.message || "Something went wrong.");
   } finally {
     // If the live-events list re-rendered meanwhile, this button is already
     // detached from the page - harmless, the fresh one already shows the
@@ -105,16 +147,30 @@ async function withTunnelButtonState(button, action) {
   }
 }
 
+// Talent View / OBS URL only need the sharing tunnel to be reachable from
+// off this machine - locally, the overlay pages work the moment an event
+// goes live, tunnel or not (see app.py's /overlay/{event_id}, mounted on
+// this same local server). So these use the tunnel's public URL only once
+// it's actually connected (started explicitly via "Connect Tunnel" above,
+// never by these buttons themselves); otherwise they fall back to this
+// page's own local origin, instantly, with no tunnel involved at all.
+function overlayBaseUrl() {
+  if (currentTunnelStatus === "connected") {
+    return getTunnelUrl();
+  }
+  return Promise.resolve(window.location.origin);
+}
+
 function openTalentView(eventId, button) {
-  return withTunnelButtonState(button, async () => {
-    const base = await getTunnelUrl();
+  return withBusyButtonState(button, "Opening...", async () => {
+    const base = await overlayBaseUrl();
     window.open(`${base}/overlay/${encodeURIComponent(eventId)}`, "_blank");
   });
 }
 
 function copyObsUrl(eventId, button) {
-  return withTunnelButtonState(button, async () => {
-    const base = await getTunnelUrl();
+  return withBusyButtonState(button, "Copying...", async () => {
+    const base = await overlayBaseUrl();
     const url = `${base}/overlay/${encodeURIComponent(eventId)}/mobile`;
     navigator.clipboard.writeText(url).then(
       () => alert("OBS browser-source URL copied to clipboard."),
@@ -185,6 +241,7 @@ async function refreshLiveEvents() {
 }
 
 liveStartBtn.addEventListener("click", startLiveEvent);
+connectTunnelBtn.addEventListener("click", handleConnectTunnelClick);
 setInterval(refreshLiveEvents, 2000);
 refreshLiveEvents();
 
